@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>// Le Grand Quiz des Nouveautés — passerelle « sans serveur »
+// Le moteur (core.mjs) tourne dans le navigateur du maître du jeu ; les téléphones lui parlent via une base temps réel (Firebase).
+// Les écrans existants (host.html / play.html) sont inchangés : on remplace simplement fetch('/api/...') et EventSource.
+//
+// Structure dans la base : games/{room}/
+//   owner     uid anonyme du grand écran (seul autorisé à écrire les vues)
+//   public    JSON des équipes (écran d'inscription)
+//   views/{pid}   JSON de la vue personnelle de chaque joueur (cartes secrètes comprises)
+//   inbox/{id}    requêtes des téléphones {path, method, body, reqId}
+//   replies/{reqId}  réponse du grand écran {status, body}
+//   presence/{pid}   true tant que le téléphone est connecté
+(function (G) {
+  const rnd = (n = 12) => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
+  const jsonResp = (status, obj) => new Response(typeof obj === 'string' ? obj : JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
+
+  /* ---------- Transports ---------- */
+  function firebaseTransport(config, { auth } = {}) {
+    const fb = G.firebase; fb.initializeApp(config);
+    const db = fb.database();
+    const ready = auth ? fb.auth().signInAnonymously().then(c => c.user.uid) : Promise.resolve(null);
+    const listeners = new Set();
+    db.ref('.info/connected').on('value', s => listeners.forEach(cb => cb(!!s.val())));
+    return {
+      ready,
+      onConnection: cb => { listeners.add(cb); return () => listeners.delete(cb); },
+      set: (p, v) => db.ref(p).set(v),
+      get: p => db.ref(p).get().then(s => s.val()),
+      on: (p, cb) => { const r = db.ref(p), h = s => cb(s.val()); r.on('value', h); return () => r.off('value', h); },
+      push: (p, v) => db.ref(p).push(v).then(r => r.key),
+      onChild: (p, cb) => { const r = db.ref(p), h = s => cb(s.key, s.val()); r.on('child_added', h); return () => r.off('child_added', h); },
+      remove: p => db.ref(p).remove(),
+      presence: p => { const r = db.ref(p); db.ref('.info/connected').on('value', s => { if (s.val()) { r.onDisconnect().remove(); r.set(true); } }); },
+      cleanupOnDisconnect: p => db.ref(p).onDisconnect().remove(),
+    };
+  }
+  // Transport en mémoire (tests automatiques) : même interface, partagé entre « grand écran » et « téléphones »
+  function memoryTransport() {
+    const data = {}, subs = [];
+    const parts = p => p.split('/').filter(Boolean);
+    const getAt = p => parts(p).reduce((o, k) => (o == null ? undefined : o[k]), data);
+    const notify = () => subs.forEach(s => s.fire());
+    const setAt = (p, v) => { const ks = parts(p); let o = data; ks.slice(0, -1).forEach(k => { o = o[k] = o[k] || {}; }); if (v === null || v === undefined) delete o[ks.at(-1)]; else o[ks.at(-1)] = JSON.parse(JSON.stringify(v)); setTimeout(notify, 1); };
+    return {
+      ready: Promise.resolve('host-uid'), onConnection: cb => { cb(true); return () => {}; },
+      set: async (p, v) => setAt(p, v), get: async p => getAt(p) ?? null, remove: async p => setAt(p, null),
+      on: (p, cb) => { let last; const s = { fire() { const v = JSON.stringify(getAt(p) ?? null); if (v !== last) { last = v; cb(JSON.parse(v)); } } }; subs.push(s); setTimeout(() => s.fire(), 1); return () => subs.splice(subs.indexOf(s), 1); },
+      push: async (p, v) => { const k = Date.now().toString(36) + rnd(4); setAt(p + '/' + k, v); return k; },
+      onChild: (p, cb) => { const seen = new Set(); const s = { fire() { Object.entries(getAt(p) || {}).forEach(([k, v]) => { if (!seen.has(k)) { seen.add(k); cb(k, v); } }); } }; subs.push(s); return () => subs.splice(subs.indexOf(s), 1); },
+      presence: p => setAt(p, true), cleanupOnDisconnect: () => {},
+      _data: data,
+    };
+  }
+
+  /* ---------- Côté grand écran ---------- */
+  // Remplace fetch('/api/…'), EventSource et les images /qr/… par des appels directs au moteur local
+  function hostShim(app, scope = G) {
+    const realFetch = scope.fetch && scope.fetch.bind(scope);
+    const local = (url, init) => app.fetch(new Request('http://quiz.local' + url, init), { loopback: true });
+    scope.fetch = (url, init) => (typeof url === 'string' && url.startsWith('/')) ? local(url, init) : realFetch(url, init);
+    scope.EventSource = class {
+      constructor(url) {
+        this.onmessage = null;
+        local(url).then(async r => {
+          const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+          for (;;) { const { value, done } = await rd.read(); if (done) break; buf += dec.decode(value, { stream: true }); let i;
+            while ((i = buf.indexOf('\n\n')) >= 0) { const ch = buf.slice(0, i); buf = buf.slice(i + 2); const l = ch.split('\n').find(x => x.startsWith('data: ')); if (l && this.onmessage) this.onmessage({ data: l.slice(6) }); } }
+        });
+      }
+      close() {}
+    };
+    if (scope.document && scope.MutationObserver) {
+      const fix = img => { const src = img.getAttribute('src'); if (!src || !src.startsWith('/qr/') || img.dataset.qr === src) return; img.dataset.qr = src;
+        local(src).then(r => r.text()).then(svg => { img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg); }); };
+      new scope.MutationObserver(() => scope.document.querySelectorAll('img[src^="/qr/"]').forEach(fix)).observe(scope.document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    }
+  }
+  // Publie les vues des joueurs et traite leurs requêtes
+  async function hostBridge(app, T, room) {
+    const uid = await T.ready, base = 'games/' + room;
+    await T.set(base + '/owner', uid);
+    const last = {}, lastAt = {}; let presence = {};
+    function publish() {
+      const now = Date.now();
+      for (const pid of app.pids()) {
+        const v = app.playerView(pid); if (v.error) continue;
+        const { serverNow, ...rest } = v; const sig = JSON.stringify(rest);
+        if (last[pid] === sig && now - (lastAt[pid] || 0) < 3500) continue; // rafraîchit l'horloge toutes les ~3 s
+        last[pid] = sig; lastAt[pid] = now; T.set(base + '/views/' + pid, JSON.stringify(v));
+      }
+      const hv = app.hostView();
+      const pub = JSON.stringify(hv.teams.map(t => ({ id: t.id, name: t.name, color: t.color, players: t.players })));
+      if (last.__pub !== pub) { last.__pub = pub; T.set(base + '/public', pub); }
+    }
+    T.on(base + '/presence', val => { presence = val || {}; app.pids().forEach(pid => app.setPresence(pid, !!presence[pid])); });
+    T.onChild(base + '/inbox', async (key, msg) => {
+      T.remove(base + '/inbox/' + key);
+      if (!msg || !msg.reqId || !String(msg.path || '').startsWith('/api/') || String(msg.path).startsWith('/api/host/')) return;
+      let status = 500, body = '{}';
+      try {
+        const r = await app.fetch(new Request('http://quiz.local' + msg.path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(msg.body || {}) }), { loopback: false });
+        status = r.status; body = await r.text();
+        if (msg.path === '/api/join' && status === 200) { const pid = JSON.parse(body).pid; app.setPresence(pid, !!presence[pid]); publish(); }
+      } catch (e) { body = JSON.stringify({ error: String(e.message || e) }); }
+      await T.set(base + '/replies/' + msg.reqId, { status, body });
+      setTimeout(() => T.remove(base + '/replies/' + msg.reqId), 60000);
+    });
+    publish();
+    return { publish, room };
+  }
+
+  /* ---------- Côté téléphone ---------- */
+  function phoneShim(T, room, scope = G) {
+    const base = 'games/' + room;
+    const realFetch = scope.fetch && scope.fetch.bind(scope);
+    async function rpc(path, body) {
+      const reqId = rnd(16);
+      const reply = new Promise(res => { const off = T.on(base + '/replies/' + reqId, v => { if (v) { off(); res(v); } }); });
+      await T.push(base + '/inbox', { path, body: body || {}, reqId, at: Date.now() });
+      const v = await Promise.race([reply, new Promise(r => setTimeout(() => r({ status: 504, body: JSON.stringify({ error: 'Le grand écran ne répond pas. Vérifie qu\'il est bien ouvert.' }) }), 12000))]);
+      return jsonResp(v.status, v.body);
+    }
+    scope.fetch = async (url, init = {}) => {
+      if (typeof url !== 'string' || !url.startsWith('/api/')) return realFetch(url, init);
+      const u = new URL(url, 'http://x');
+      if (u.pathname === '/api/team') {
+        const pub = JSON.parse((await T.get(base + '/public')) || 'null');
+        const t = pub && pub.find(x => x.id === u.searchParams.get('team'));
+        return t ? jsonResp(200, { id: t.id, name: t.name, color: t.color, players: t.players.map(p => ({ name: p.name, taken: p.online })) })
+          : jsonResp(404, { error: pub ? 'Équipe introuvable' : 'Partie introuvable : re-scanne le QR code affiché sur le grand écran.' });
+      }
+      if (u.pathname === '/api/whoami' || u.pathname === '/api/state') {
+        const v = await T.get(base + '/views/' + u.searchParams.get('pid'));
+        if (u.pathname === '/api/whoami') return jsonResp(v ? 200 : 404, {});
+        return v ? jsonResp(200, v) : jsonResp(404, { error: 'unknown' });
+      }
+      let body = {}; try { body = init.body ? JSON.parse(init.body) : {}; } catch (e) {}
+      return rpc(u.pathname, body);
+    };
+    scope.EventSource = class {
+      constructor(url) {
+        const pid = new URL(url, 'http://x').searchParams.get('pid');
+        this.onmessage = null; let first = true;
+        T.presence(base + '/presence/' + pid);
+        this.off = T.on(base + '/views/' + pid, v => {
+          if (v === null) { if (!first) return; v = JSON.stringify({ error: 'unknown' }); }
+          first = false; this.onmessage && this.onmessage({ data: v });
+        });
+      }
+      close() { this.off && this.off(); }
+    };
+  }
+
+  G.QZBridge = { rnd, firebaseTransport, memoryTransport, hostShim, hostBridge, phoneShim };
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+
+<script>
+(function(){
+  const CFG = {"apiKey":"AIzaSyCzC7lFCk1vPdyv5tcP-2ZHKOHMZ_0OxKU","authDomain":"quiz-nouveautes.firebaseapp.com","databaseURL":"https://quiz-nouveautes-default-rtdb.europe-west1.firebasedatabase.app","projectId":"quiz-nouveautes","storageBucket":"quiz-nouveautes.firebasestorage.app","messagingSenderId":"315349903457","appId":"1:315349903457:web:21bf916186e04baef36220"};
+  const qs = new URLSearchParams(location.search);
+  const room = qs.get('room');
+  if (!CFG || !room) return; // sans partie : la page invite à scanner le QR code
+  const T = QZBridge.firebaseTransport(CFG, { auth: false });
+  QZBridge.phoneShim(T, room);
+})();
+</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b1f1c">
+<title>Quiz — Joueur</title>
+<style>
+:root{--bg:#0b1f1c;--bg2:#12302b;--card:#173c36;--line:#2a5a52;--txt:#eef7f4;--mut:#9fbfb8;--acc:#ffd166;--ok:#2ecc71;--ko:#ff5c5c;--tc:#4dabf7}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;overflow-x:hidden;min-height:100%;background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;overscroll-behavior:none}
+body{padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button{font:inherit;border:none;border-radius:16px;cursor:pointer;color:inherit}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:var(--bg2);border-bottom:4px solid var(--tc);position:sticky;top:0;z-index:5}
+header .tn{font-weight:800;font-size:17px;flex:1}
+header .me{font-size:13px;color:var(--mut)}
+header .sc{font-size:24px;font-weight:900;font-variant-numeric:tabular-nums}
+main{padding:16px}
+.center{text-align:center;padding:24px 8px}
+.k{font-size:13px;letter-spacing:2px;text-transform:uppercase;color:var(--mut)}
+.t{font-size:26px;font-weight:800;margin:8px 0;overflow-wrap:anywhere}
+.m{color:var(--mut);font-size:15px;line-height:1.45}
+.timer{font-size:56px;font-weight:900;color:var(--acc);font-variant-numeric:tabular-nums;text-align:center;line-height:1}
+.bar{height:8px;border-radius:4px;background:var(--card);overflow:hidden;margin:10px 0 16px}
+.bar i{display:block;height:100%;background:var(--acc);transition:width .2s linear}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.cardx{min-width:0;overflow-wrap:anywhere;background:linear-gradient(160deg,#20524a,#173c36);border:2px solid var(--line);border-radius:16px;padding:12px;text-align:left;min-height:118px;display:flex;flex-direction:column;gap:4px;position:relative}
+.cardx.malus{background:linear-gradient(160deg,#5a2330,#3a1820);border-color:#7a3344}
+.cardx .i{font-size:32px}
+.cardx .n{font-weight:800;font-size:15px}
+.cardx .d{font-size:12px;color:var(--mut);line-height:1.3}
+.cardx .kind{position:absolute;top:8px;right:10px;font-size:10px;letter-spacing:1px;text-transform:uppercase;color:var(--mut)}
+.cardx.sel{border-color:var(--acc);box-shadow:0 0 0 3px rgba(255,209,102,.35)}
+.cardx:disabled{opacity:.5}
+.targets{display:grid;gap:8px;margin-top:12px}
+.targets button{padding:14px;font-weight:700;font-size:17px;border-left:8px solid;background:var(--card);text-align:left}
+.played{background:var(--card);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:14px}
+.answers{display:grid;gap:12px}
+.ans{padding:20px 16px;font-size:19px;font-weight:700;text-align:left;display:flex;gap:14px;align-items:center;min-height:76px;transition:transform .25s}
+.ans .l{flex:none;width:40px;height:40px;border-radius:10px;background:rgba(0,0,0,.25);display:flex;align-items:center;justify-content:center;font-weight:900}
+.ans:active{transform:scale(.97)}
+.c0{background:#1971c2}.c1{background:#c2255c}.c2{background:#2b8a3e}.c3{background:#e67700}
+.ans.mine{outline:4px solid #fff}
+.ans.off{opacity:.25}
+.ans.ok{background:var(--ok)!important;opacity:1}
+.ov{background:var(--bg2);border:2px dashed var(--acc);border-radius:16px;padding:22px;text-align:center;margin-bottom:14px}
+.ov .t{font-size:22px}
+.res{font-size:64px;text-align:center;margin-top:10px}
+.delta{font-size:44px;font-weight:900;text-align:center}
+.tag{display:inline-block;background:var(--card);border-radius:999px;padding:5px 12px;font-size:13px;color:var(--mut);margin:3px}
+.tag.acc{background:var(--acc);color:#1b1b1b;font-weight:700}
+input{width:100%;padding:16px;border-radius:14px;border:2px solid var(--line);background:var(--card);color:var(--txt);font-size:18px;margin:10px 0}
+.btn{width:100%;padding:18px;background:var(--acc);color:#1b1b1b;font-weight:800;font-size:19px;margin-top:6px}
+.names{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:14px 0}
+.names button{background:var(--card);padding:12px 16px;font-weight:600;border:2px solid var(--line)}
+.names button:disabled{opacity:.35}
+.err{color:var(--ko);text-align:center;min-height:22px;font-size:14px;margin-top:8px}
+.pop{animation:pop .45s cubic-bezier(.2,1.6,.4,1)} @keyframes pop{from{transform:scale(.6);opacity:0}to{transform:scale(1);opacity:1}}
+.shake{animation:sh .4s} @keyframes sh{25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
+.rk{display:flex;align-items:center;gap:10px;background:var(--card);border-radius:12px;padding:12px 14px;margin:8px 0;border-left:6px solid;font-weight:700}
+.rk .p{margin-left:auto}
+.rk.me{outline:2px solid var(--acc)}
+</style>
+</head>
+<body>
+<header id="hd" style="display:none"><div><div class="tn" id="tn"></div><div class="me" id="me"></div></div><div style="flex:1"></div><div class="sc" id="sc"></div></header>
+<main id="app"></main>
+<div class="err" id="err"></div>
+<script>
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const $=id=>document.getElementById(id);
+const qs=new URLSearchParams(location.search);
+let team=qs.get('team')||localStorage.getItem('qz_team');
+if(qs.get('pid'))localStorage.setItem('qz_pid_'+team,qs.get('pid'));
+let pid=localStorage.getItem('qz_pid_'+team);
+let V=null,off=0,lastKey=null,sel=null,perm=null,permT=null,sending=false,es=null;
+const tm=id=>V.teams.find(t=>t.id===id);
+const left=()=>V&&V.endsAt?Math.max(0,(V.endsAt-(Date.now()+off))/1000):0;
+function err(m){$('err').textContent=m||'';if(m)setTimeout(()=>{if($('err').textContent===m)$('err').textContent=''},3500)}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return r.json()}
+const vib=p=>{try{navigator.vibrate&&navigator.vibrate(p)}catch(e){}};
+
+/* -------- rejoindre -------- */
+async function joinScreen(){
+  if(!team){$('app').innerHTML=`<div class="center"><div class="t">📷 Scanne le QR code de ton équipe</div><div class="m">Il est affiché sur le grand écran.</div></div>`;return}
+  const r=await fetch('/api/team?team='+encodeURIComponent(team));
+  if(!r.ok){$('app').innerHTML=`<div class="center"><div class="t">Équipe introuvable</div><div class="m">Re-scanne le QR code sur le grand écran.</div></div>`;return}
+  const T=await r.json();document.documentElement.style.setProperty('--tc',T.color);
+  $('app').innerHTML=`<div class="center"><div class="k">Tu rejoins</div><div class="t" style="color:${T.color};font-size:34px">${esc(T.name)}</div>
+   ${T.players.length?`<div class="m">Qui es-tu ?</div><div class="names">${T.players.map(p=>`<button ${p.taken?'disabled':''} onclick="join(this.textContent)">${esc(p.name)}</button>`).join('')}</div><div class="m">ou</div>`:''}
+   <input id="nm" placeholder="Ton prénom" autocomplete="given-name" maxlength="30">
+   <button class="btn" onclick="join($('nm').value)">Rejoindre l'équipe 🚀</button></div>`;
+}
+async function join(name){
+  if(!name||!name.trim())return err('Indique ton prénom');
+  const j=await post('/api/join',{team,name,pid});
+  if(j.error)return err(j.error);
+  pid=j.pid;localStorage.setItem('qz_pid_'+team,pid);localStorage.setItem('qz_team',team);connect();
+}
+let lastMsg=0,pollT=null;
+function onState(v){if(v.error){es&&es.close();clearInterval(pollT);localStorage.removeItem('qz_pid_'+team);pid=null;joinScreen();return}lastMsg=Date.now();V=v;off=V.serverNow-Date.now();render()}
+function connect(){
+  es&&es.close();clearInterval(pollT);
+  es=new EventSource('/api/stream?pid='+pid);
+  es.onmessage=e=>onState(JSON.parse(e.data));
+  // Secours : si le flux temps réel est bloqué par le réseau, on interroge le serveur chaque seconde
+  pollT=setInterval(()=>{if(Date.now()-lastMsg<5000)return;fetch('/api/state?pid='+pid,{cache:'no-store'}).then(r=>r.json()).then(v=>{const m=lastMsg;onState(v);lastMsg=m})
+    .catch(()=>{})},1000);
+  es.onerror=()=>{ // pid inconnu (serveur redémarré) → retour à l'écran d'inscription
+    fetch('/api/whoami?pid='+pid).then(r=>{if(r.status===404){es.close();localStorage.removeItem('qz_pid_'+team);pid=null;joinScreen()}}).catch(()=>{});
+  };
+}
+
+/* -------- rendu -------- */
+function render(){
+  const T=tm(V.me.team);
+  document.documentElement.style.setProperty('--tc',T.color);
+  $('hd').style.display='flex';$('tn').textContent=T.name;$('me').textContent='👤 '+V.me.name;$('sc').textContent=T.score;
+  const key=V.phase+'|'+(V.round&&V.round.n)+'|'+V.qi;
+  const changed=key!==lastKey;lastKey=key;
+  if(changed){sel=null;sending=false;clearInterval(permT);perm=null;if(V.phase==='question')vib([80,40,80]);if(V.phase==='prep')vib(60)}
+  ({lobby,roundIntro,prep,question,reveal,roundEnd,end})[V.phase]?.(changed);
+}
+function cardsHtml(interactive){
+  if(!V.cards.length)return `<div class="m center" style="padding:12px">Aucune carte en main.<br>Les cartes se gagnent en fin de manche selon le classement.</div>`;
+  return `<div class="cards">${V.cards.map(c=>`<button class="cardx ${c.kind} ${sel===c.id?'sel':''}" ${interactive?`onclick="pickCard('${c.id}')"`:'disabled'}><span class="kind">${c.kind}</span><span class="i">${c.icon}</span><span class="n">${esc(c.name)}</span><span class="d">${esc(c.desc)}</span></button>`).join('')}</div>`;
+}
+function lobby(){
+  const T=tm(V.me.team);
+  $('app').innerHTML=`<div class="center"><div class="res pop">🎉</div><div class="t">Tu es dans l'équipe</div><div class="t" style="color:${T.color}">${esc(T.name)}</div>
+  <div class="m">En attente du lancement de la partie…</div>
+  <div style="margin-top:16px">${T.players.map(p=>`<span class="tag ${p.online?'acc':''}">${p.online?'🟢':'⚪'} ${esc(p.name)}</span>`).join('')}</div></div>
+  <div class="m" style="margin-top:20px;line-height:1.6">📖 <b>Règles express</b><br>• Avant chaque question : 15 s pour voir le thème et jouer tes cartes.<br>• Le premier de l'équipe qui répond engage toute l'équipe, sans retour !<br>• Seule la 1re équipe juste marque. Faux avant elle = points perdus, offerts à l'équipe dernière.</div>`;
+}
+function roundIntro(){
+  $('app').innerHTML=`<div class="center"><div class="k">Manche ${V.round.n} / ${V.round.total}${V.round.final?' · FINALE ×2 🔥':''}</div><div class="t pop">${esc(V.round.domain)}</div><div class="m">Prépare-toi… Voici tes cartes :</div></div>${cardsHtml(false)}`;
+}
+function prep(changed){
+  if(!changed&&document.querySelector('.cardx.sel'))return drawPrepPlays(); // ne pas casser la sélection en cours
+  const others=V.teams.filter(t=>t.id!==V.me.team);
+  const c=V.cards.find(x=>x.id===sel);
+  $('app').innerHTML=`<div class="k" style="text-align:center">Question ${V.qi+1}/${V.round.nq} · 🕵️ Thème mystère</div>
+   <div class="t" style="text-align:center;font-size:21px;font-style:italic;color:var(--acc)">« ${esc(V.q.theme)} »</div>
+   <div class="timer" id="cnt"></div><div class="bar"><i id="bi"></i></div>
+   <div class="k" style="margin-bottom:8px">🎴 Tes cartes — touche pour jouer</div>
+   ${cardsHtml(true)}
+   ${c?`<div class="ov pop" style="margin-top:12px"><div class="t">${c.icon} ${esc(c.name)}</div>${c.target?`<div class="m">Contre quelle équipe ?</div><div class="targets">${others.map(t=>`<button style="border-color:${t.color}" onclick="playCard('${t.id}')">${esc(t.name)} <span style="float:right;color:var(--mut);font-weight:500">🎴 ${t.nCards}</span></button>`).join('')}</div>`:`<button class="btn" onclick="playCard(null)">Activer pour ${c.kind==='bonus'?'mon équipe':'cette question'}</button>`}<button class="btn" style="background:var(--card);color:var(--txt)" onclick="sel=null;prep(true)">Annuler</button></div>`:''}
+   <div id="pp"></div>`;
+  drawPrepPlays();
+}
+function drawPrepPlays(){const el=$('pp');if(!el)return;el.innerHTML=(V.q.myPlays||[]).map(p=>`<div class="played">✅ <b>${esc(p.player)}</b> a joué ${p.icon} ${esc(p.name)}${p.target?` → ${esc(tm(p.target).name)}`:''}</div>`).join('')}
+function pickCard(id){sel=sel===id?null:id;prep(true)}
+async function playCard(target){
+  if(sending)return;sending=true;
+  const j=await post('/api/card',{pid,card:sel,target});sending=false;
+  if(j.error){err(j.error);vib(200)}else vib(40);
+  sel=null;if(V.phase==='prep')prep(true);
+}
+function question(changed){
+  const e=V.q.myEff||{},A=V.q.myAnswer;
+  const L=i=>V.q.type==='vrai_faux'?['V','F'][i]:'ABCD'[i];
+  let top='';
+  if(e.pass)top=`<div class="ov"><div class="t">⛔ Passe ton tour</div><div class="m">Une équipe adverse vous a bloqués sur cette question.</div></div>`;
+  else if(e.auto)top=`<div class="ov"><div class="t">🔮 Réponse magique activée</div><div class="m">Vous avez déjà la bonne réponse et les points. Croisez les doigts !</div></div>`;
+  else if(A)top=`<div class="ov pop"><div class="t">🔒 Réponse verrouillée</div><div class="m"><b>${esc(A.by)}</b> a répondu <b>${L(A.opt)}</b> pour l'équipe. Résultat à la fin du chrono…</div></div>`;
+  const badges=[e.bet&&'🎲 Pari forcé : question ×2 (gain et perte)',e.double&&'⚡ Double actif',e.insurance&&'🧯 Assurance active',e.shuffle&&'🌀 Mélangeur !',e.fifty&&'✂️ 50/50'].filter(Boolean).map(b=>`<span class="tag acc">${b}</span>`).join('');
+  const slowLeft=V.q.slowUntil?Math.max(0,(V.q.slowUntil-(Date.now()+off))/1000):0;
+  const blocked=e.pass||e.auto||A;
+  if(e.shuffle&&!blocked&&!permT){perm=[...V.q.opts.keys()];permT=setInterval(()=>{perm=perm.sort(()=>Math.random()-.5);if(V.phase==='question'&&!V.q.myAnswer)question(false)},2000)}
+  if(blocked&&permT){clearInterval(permT);permT=null}
+  const order=perm||[...V.q.opts.keys()];
+  $('app').innerHTML=`<div class="timer" id="cnt"></div><div class="bar"><i id="bi"></i></div><div style="text-align:center">${badges}</div>${top}
+   ${slowLeft>0&&!blocked?`<div class="ov"><div class="t">🐢 Ralenti…</div><div class="m">Une équipe vous a ralentis. Réponses dans <b id="slw">${Math.ceil(slowLeft)}</b> s</div></div>`:
+   `<div class="answers">${order.map(i=>{const rm=V.q.removed.includes(i);return `<button class="ans c${i%4} ${A&&A.opt===i?'mine':''} ${(A&&A.opt!==i)||rm||e.pass||e.auto?'off':''}" ${blocked||rm?'disabled':''} onclick="answer(${i})"><span class="l">${L(i)}</span><span>${esc(V.q.opts[i])}</span></button>`}).join('')}</div>`}
+   <div class="m" style="text-align:center;margin-top:12px">La question est sur le grand écran 📺</div>`;
+}
+async function answer(i){
+  if(sending||V.q.myAnswer)return;sending=true;
+  document.querySelectorAll('.ans').forEach(b=>b.disabled=true);vib(30);
+  const j=await post('/api/answer',{pid,opt:i});sending=false;
+  if(j.error){err(j.error);vib(200);if(V.phase==='question')question(false)}
+}
+function reveal(){
+  const R=V.q.results[V.me.team],ok=V.q.correct;
+  const L=i=>V.q.type==='vrai_faux'?['V','F'][i]:'ABCD'[i];
+  const msg={first:['🏆','Bravo ! Première bonne réponse'],late:['😅','Juste… mais une équipe a été plus rapide'],wrong:['💥','Mauvaise réponse'],"wrong-safe":['🙃','Faux, mais sans pénalité'],auto:['🔮','Réponse magique'],pass:['⛔','Vous avez passé votre tour'],none:['😶','Pas de réponse']}[R.status]||['',''];
+  if(R.status==='first')vib([60,40,60,40,120]);else if(R.status==='wrong')vib(300);
+  $('app').innerHTML=`<div class="res pop ${R.status==='wrong'?'shake':''}">${msg[0]}</div><div class="t" style="text-align:center">${msg[1]}</div>
+   <div class="delta" style="color:${R.delta>0?'var(--ok)':R.delta<0?'var(--ko)':'var(--mut)'}">${R.delta>0?'+':''}${R.delta}</div>
+   <div class="m" style="text-align:center">${R.notes.map(esc).join('<br>')}</div>
+   <div class="ov" style="margin-top:14px;border-style:solid;border-color:var(--ok)"><div class="k">Bonne réponse</div><div class="t" style="font-size:19px">${L(ok)} — ${esc(V.q.opts[ok])}</div></div>
+   <div class="m" style="text-align:center;margin-top:10px">📺 Correction sur le grand écran — l'animateur lance la suite</div>
+   ${V.q.plays.length?`<div class="k" style="margin:14px 0 6px">🎴 Cartes révélées</div>${V.q.plays.map(p=>`<div class="played">${p.icon} <b>${esc(p.name)}</b> · ${esc(tm(p.by).name)}${p.target?` → ${esc(tm(p.target).name)}`:''}${p.result?` <span class="tag">${esc(p.result)}</span>`:''}</div>`).join('')}`:''}`;
+}
+function roundEnd(){
+  const me=V.me.team,rank=V.ranking.indexOf(me);
+  $('app').innerHTML=`<div class="center"><div class="k">Fin de la manche ${V.round.n}</div><div class="t">${['🥇','🥈','🥉','4️⃣','5️⃣','6️⃣'][rank]} Vous êtes ${rank+1}${rank?'e':'ers'}</div></div>
+   ${V.ranking.map((id,i)=>{const t=tm(id);return `<div class="rk ${id===me?'me':''}" style="border-color:${t.color}">${i+1}. ${esc(t.name)}${V.distribution?` <span class="tag">🎴 +${V.distribution[id]||0}</span>`:''}<span class="p">${t.score}</span></div>`}).join('')}
+   ${V.received?(V.received.length?`<div class="k" style="margin:16px 0 8px">🎁 Vos nouvelles cartes (secrètes !)</div><div class="cards pop">${V.received.map(c=>`<div class="cardx ${c.kind}"><span class="kind">${c.kind}</span><span class="i">${c.icon}</span><span class="n">${esc(c.name)}</span><span class="d">${esc(c.desc)}</span></div>`).join('')}</div>`:`<div class="m center">Pas de nouvelle carte cette fois… Les malus des autres peuvent changer la donne !</div>`):''}`;
+}
+function end(){
+  const me=V.me.team,rank=V.ranking.indexOf(me);
+  $('app').innerHTML=`<div class="center"><div class="res pop">${['🏆','🥈','🥉','👏','👏','👏'][rank]}</div><div class="t">${rank===0?'Victoire !':'Partie terminée'}</div><div class="m">Votre équipe termine ${rank+1}${rank?'e':'re'}</div></div>
+   ${V.ranking.map((id,i)=>{const t=tm(id);return `<div class="rk ${id===me?'me':''}" style="border-color:${t.color}">${i+1}. ${esc(t.name)}<span class="p">${t.score}</span></div>`}).join('')}`;
+}
+/* chrono */
+(function loop(){
+  if(V&&['prep','question'].includes(V.phase)){
+    const s=left(),tot=V.phase==='prep'?V.cfg.prepSec:V.cfg.qSec;
+    if($('cnt'))$('cnt').textContent=V.paused?'⏸':Math.ceil(s);
+    if($('bi'))$('bi').style.width=(100*s/tot)+'%';
+    if(V.phase==='question'&&V.q.slowUntil){const sl=(V.q.slowUntil-(Date.now()+off))/1000;if($('slw')){if(sl<=0)question(false);else $('slw').textContent=Math.ceil(sl)}}
+  }
+  requestAnimationFrame(loop)})();
+if(pid)connect();else joinScreen();
+</script>
+</body>
+</html>
