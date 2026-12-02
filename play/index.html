@@ -82,7 +82,9 @@
   // Publie les vues des joueurs et traite leurs requêtes
   async function hostBridge(app, T, room) {
     const uid = await T.ready, base = 'games/' + room;
-    await T.set(base + '/owner', uid);
+    const cur = await T.get(base + '/owner');
+    if (cur && cur !== uid) throw new Error('ROOM_TAKEN'); // partie reprise depuis un autre navigateur : impossible
+    if (!cur) await T.set(base + '/owner', uid);
     const last = {}, lastAt = {}; let presence = {};
     function publish() {
       const now = Date.now();
@@ -96,8 +98,9 @@
       const pub = JSON.stringify(hv.teams.map(t => ({ id: t.id, name: t.name, color: t.color, players: t.players })));
       if (last.__pub !== pub) { last.__pub = pub; T.set(base + '/public', pub); }
     }
-    T.on(base + '/presence', val => { presence = val || {}; app.pids().forEach(pid => app.setPresence(pid, !!presence[pid])); });
-    T.onChild(base + '/inbox', async (key, msg) => {
+    const unsubs = [];
+    unsubs.push(T.on(base + '/presence', val => { presence = val || {}; app.pids().forEach(pid => app.setPresence(pid, !!presence[pid])); }));
+    unsubs.push(T.onChild(base + '/inbox', async (key, msg) => {
       T.remove(base + '/inbox/' + key);
       if (!msg || !msg.reqId || !String(msg.path || '').startsWith('/api/') || String(msg.path).startsWith('/api/host/')) return;
       let status = 500, body = '{}';
@@ -108,9 +111,9 @@
       } catch (e) { body = JSON.stringify({ error: String(e.message || e) }); }
       await T.set(base + '/replies/' + msg.reqId, { status, body });
       setTimeout(() => T.remove(base + '/replies/' + msg.reqId), 60000);
-    });
+    }));
     publish();
-    return { publish, room };
+    return { publish, room, stop: () => unsubs.forEach(u => u()) };
   }
 
   /* ---------- Côté téléphone ---------- */
@@ -284,21 +287,29 @@ function render(){
   const T=tm(V.me.team);
   document.documentElement.style.setProperty('--tc',T.color);
   $('hd').style.display='flex';$('tn').textContent=T.name;$('me').textContent='👤 '+V.me.name;$('sc').textContent=T.score;
-  const key=V.phase+'|'+(V.round&&V.round.n)+'|'+V.qi;
+  const key=V.phase+'|'+(V.round&&V.round.n)+'|'+V.qi+'|'+(V.tb?V.tb.n:'')+'|'+V.ruleSlide+'|'+(V.q&&V.q.cancelled?'x':'');
   const changed=key!==lastKey;lastKey=key;
   if(changed){sel=null;sending=false;clearInterval(permT);perm=null;if(V.phase==='question')vib([80,40,80]);if(V.phase==='prep')vib(60)}
-  ({lobby,roundIntro,prep,question,reveal,roundEnd,end})[V.phase]?.(changed);
+  ({lobby,rules,tiebreakIntro,roundIntro,prep,question,reveal,roundEnd,end})[V.phase]?.(changed);
 }
 function cardsHtml(interactive){
   if(!V.cards.length)return `<div class="m center" style="padding:12px">Aucune carte en main.<br>Les cartes se gagnent en fin de manche selon le classement.</div>`;
   return `<div class="cards">${V.cards.map(c=>`<button class="cardx ${c.kind} ${sel===c.id?'sel':''}" ${interactive?`onclick="pickCard('${c.id}')"`:'disabled'}><span class="kind">${c.kind}</span><span class="i">${c.icon}</span><span class="n">${esc(c.name)}</span><span class="d">${esc(c.desc)}</span></button>`).join('')}</div>`;
+}
+function rules(){
+  $('app').innerHTML=`<div class="center"><div class="res pop">📺</div><div class="t">Écoute bien les règles !</div><div class="m">L'animateur les présente sur le grand écran (${V.ruleSlide+1}/${V.ruleSlides}).</div></div>
+   <div class="k" style="margin:10px 0 8px">🎴 Tes cartes de départ</div>${cardsHtml(false)}`;
+}
+function tiebreakIntro(){
+  const mine=V.tb&&V.tb.teams.includes(V.me.team);
+  $('app').innerHTML=`<div class="center"><div class="res pop">⚡</div><div class="t">Mort subite !</div><div class="m">${mine?'Ton équipe est à égalité en tête : la première bonne réponse gagne la partie. Pas de cartes, pas de pénalité.':'Les équipes à égalité en tête se départagent. Regarde le grand écran !'}</div></div>`;
 }
 function lobby(){
   const T=tm(V.me.team);
   $('app').innerHTML=`<div class="center"><div class="res pop">🎉</div><div class="t">Tu es dans l'équipe</div><div class="t" style="color:${T.color}">${esc(T.name)}</div>
   <div class="m">En attente du lancement de la partie…</div>
   <div style="margin-top:16px">${T.players.map(p=>`<span class="tag ${p.online?'acc':''}">${p.online?'🟢':'⚪'} ${esc(p.name)}</span>`).join('')}</div></div>
-  <div class="m" style="margin-top:20px;line-height:1.6">📖 <b>Règles express</b><br>• Avant chaque question : 15 s pour voir le thème et jouer tes cartes.<br>• Le premier de l'équipe qui répond engage toute l'équipe, sans retour !<br>• Seule la 1re équipe juste marque. Faux avant elle = points perdus, offerts à l'équipe dernière.</div>`;
+  <div class="m" style="margin-top:20px;line-height:1.6">📖 <b>Règles express</b><br>• Avant chaque question : 15 s pour voir le thème et jouer tes cartes.<br>• Le premier de l'équipe qui répond engage toute l'équipe, sans retour !<br>• Seule la 1re équipe juste marque. Faux avant elle = points perdus, offerts à l'équipe dernière.<br>• Fin de manche : rattrapage, la dernière équipe reçoit le plus de cartes.</div>`;
 }
 function roundIntro(){
   $('app').innerHTML=`<div class="center"><div class="k">Manche ${V.round.n} / ${V.round.total}${V.round.final?' · FINALE ×2 🔥':''}</div><div class="t pop">${esc(V.round.domain)}</div><div class="m">Prépare-toi… Voici tes cartes :</div></div>${cardsHtml(false)}`;
@@ -328,18 +339,19 @@ function question(changed){
   const e=V.q.myEff||{},A=V.q.myAnswer;
   const L=i=>V.q.type==='vrai_faux'?['V','F'][i]:'ABCD'[i];
   let top='';
-  if(e.pass)top=`<div class="ov"><div class="t">⛔ Passe ton tour</div><div class="m">Une équipe adverse vous a bloqués sur cette question.</div></div>`;
+  if(V.q.spectator)top=`<div class="ov"><div class="t">👀 Mort subite</div><div class="m">Seules les équipes à égalité en tête répondent. Regarde le grand écran !</div></div>`;
+  else if(e.pass)top=`<div class="ov"><div class="t">⛔ Passe ton tour</div><div class="m">Une équipe adverse vous a bloqués sur cette question.</div></div>`;
   else if(e.auto)top=`<div class="ov"><div class="t">🔮 Réponse magique activée</div><div class="m">Vous avez déjà la bonne réponse et les points. Croisez les doigts !</div></div>`;
   else if(A)top=`<div class="ov pop"><div class="t">🔒 Réponse verrouillée</div><div class="m"><b>${esc(A.by)}</b> a répondu <b>${L(A.opt)}</b> pour l'équipe. Résultat à la fin du chrono…</div></div>`;
   const badges=[e.bet&&'🎲 Pari forcé : question ×2 (gain et perte)',e.double&&'⚡ Double actif',e.insurance&&'🧯 Assurance active',e.shuffle&&'🌀 Mélangeur !',e.fifty&&'✂️ 50/50'].filter(Boolean).map(b=>`<span class="tag acc">${b}</span>`).join('');
   const slowLeft=V.q.slowUntil?Math.max(0,(V.q.slowUntil-(Date.now()+off))/1000):0;
-  const blocked=e.pass||e.auto||A;
+  const blocked=e.pass||e.auto||A||V.q.spectator;
   if(e.shuffle&&!blocked&&!permT){perm=[...V.q.opts.keys()];permT=setInterval(()=>{perm=perm.sort(()=>Math.random()-.5);if(V.phase==='question'&&!V.q.myAnswer)question(false)},2000)}
   if(blocked&&permT){clearInterval(permT);permT=null}
   const order=perm||[...V.q.opts.keys()];
   $('app').innerHTML=`<div class="timer" id="cnt"></div><div class="bar"><i id="bi"></i></div><div style="text-align:center">${badges}</div>${top}
    ${slowLeft>0&&!blocked?`<div class="ov"><div class="t">🐢 Ralenti…</div><div class="m">Une équipe vous a ralentis. Réponses dans <b id="slw">${Math.ceil(slowLeft)}</b> s</div></div>`:
-   `<div class="answers">${order.map(i=>{const rm=V.q.removed.includes(i);return `<button class="ans c${i%4} ${A&&A.opt===i?'mine':''} ${(A&&A.opt!==i)||rm||e.pass||e.auto?'off':''}" ${blocked||rm?'disabled':''} onclick="answer(${i})"><span class="l">${L(i)}</span><span>${esc(V.q.opts[i])}</span></button>`}).join('')}</div>`}
+   `<div class="answers">${order.map(i=>{const rm=V.q.removed.includes(i);return `<button class="ans c${i%4} ${A&&A.opt===i?'mine':''} ${(A&&A.opt!==i)||rm||e.pass||e.auto||V.q.spectator?'off':''}" ${blocked||rm?'disabled':''} onclick="answer(${i})"><span class="l">${L(i)}</span><span>${esc(V.q.opts[i])}</span></button>`}).join('')}</div>`}
    <div class="m" style="text-align:center;margin-top:12px">La question est sur le grand écran 📺</div>`;
 }
 async function answer(i){
@@ -349,6 +361,8 @@ async function answer(i){
   if(j.error){err(j.error);vib(200);if(V.phase==='question')question(false)}
 }
 function reveal(){
+  if(V.q.cancelled){$('app').innerHTML=`<div class="center"><div class="res pop">🚫</div><div class="t">Question annulée</div><div class="m">L'animateur a annulé cette question : les points ont été rendus.</div></div>`;return}
+  if(V.q.spectator){$('app').innerHTML=`<div class="center"><div class="res pop">👀</div><div class="t">Mort subite en cours</div><div class="m">Résultat sur le grand écran.</div></div>`;return}
   const R=V.q.results[V.me.team],ok=V.q.correct;
   const L=i=>V.q.type==='vrai_faux'?['V','F'][i]:'ABCD'[i];
   const msg={first:['🏆','Bravo ! Première bonne réponse'],late:['😅','Juste… mais une équipe a été plus rapide'],wrong:['💥','Mauvaise réponse'],"wrong-safe":['🙃','Faux, mais sans pénalité'],auto:['🔮','Réponse magique'],pass:['⛔','Vous avez passé votre tour'],none:['😶','Pas de réponse']}[R.status]||['',''];
